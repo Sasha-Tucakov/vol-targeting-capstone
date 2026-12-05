@@ -94,6 +94,11 @@ assert np.isclose(daily.loc[d, "rv22"], hand)
 # - **What we try to predict (the target):** next week's realised volatility.
 # - **What the portfolio then earns:** next week's S&P return, and the T-bill rate for any cash.
 #
+# The T-bill rate for next week is the annual rate quoted today ÷ 52. (^IRX is quoted on a "discount" basis, which
+# slightly understates the true yield; the difference is under 0.01% a week, so we ignore it.)
+#
+# Short weeks (holidays) simply use the days they have. "Past week's return" in a 4-day week covers 4 days.
+#
 # ⚠️ The VIX closes at 16:15 New York time, 15 minutes after the stock market. A fund deciding at 16:00 would
 # see a VIX value up to 15 minutes old. This is a small timing difference and we accept it.
 
@@ -118,6 +123,7 @@ weekly["target_vol"] = weekly["rv_week"].shift(-1)
 weekly["ret_next"] = np.exp(weekly["ret_past"].shift(-1)) - 1   # simple return held over next week
 weekly["rf_next"] = weekly["irx"] / 100 / 52                     # T-bill rate known today, earned next week
 weekly["n_days_next"] = weekly["n_days"].shift(-1)
+weekly["target_end"] = weekly.index.to_series().shift(-1)        # last day of next week: when the target is known
 
 weekly = weekly.dropna()          # first weeks (no 22-day history yet) and the last week (no "next week")
 weekly["log_target"] = np.log(weekly["target_vol"])
@@ -127,38 +133,58 @@ weekly[FEATURES + ["target_vol", "ret_next", "rf_next"]].head()
 
 # %% [markdown]
 # ## 6. Checks that nothing leaks from the future
-# These asserts stop the notebook if the timing is wrong:
-# 1. Each week's **target volatility and its holding return come from exactly the same days** (the days of the
-#    following week).
-# 2. A hand-checked row: next week's return equals the index price at next week's close divided by the price at
-#    this week's close, minus 1. So this Friday's decision is applied to **next** week's return, never this week's.
-# 3. Every input is dated on or before the decision day.
+# The most dangerous mistake in a project like this is letting the model see the future. So for **every week**
+# the notebook rebuilds each number again, the slow way, using only the days it is allowed to use, and stops if
+# anything differs:
+# 1. **Inputs** are rebuilt from the data up to the decision day only (the rest of the data is cut off).
+# 2. **Target and holding return** are rebuilt from the days strictly after the decision day, up to the next
+#    decision day, so they cover exactly the same days. The holding return is also checked against raw prices.
+# 3. Each decision day really is the last trading day of its calendar week (checked with a second, independent
+#    calendar method).
 
 # %%
-dates = weekly.index
-for i in [0, 500, len(weekly) - 1]:
-    today = dates[i]
-    nxt = daily.loc[daily.index > today].index.to_period("W-FRI")[0]       # the week after this one
-    days_next = daily[daily.index.to_period("W-FRI") == nxt]
-    # (1) target and return use the same days
-    assert len(days_next) == weekly["n_days_next"].iloc[i]
-    assert np.isclose(weekly["target_vol"].iloc[i], np.sqrt((days_next["r"] ** 2).mean() * 252))
-    # (2) price-based hand check of the holding return
-    p_today = daily.loc[today, "sp500tr"]
-    p_next = days_next["sp500tr"].iloc[-1]
-    assert np.isclose(weekly["ret_next"].iloc[i], p_next / p_today - 1)
-    # (3) inputs are from today or earlier
-    assert np.isclose(weekly["rv22"].iloc[i], daily.loc[today, "rv22"])
-    assert np.isclose(weekly["vix"].iloc[i], daily.loc[today, "vix"] / 100)
+iso = daily.index.isocalendar()
+last_of_week = pd.Series(np.append(iso["week"].values[1:] != iso["week"].values[:-1], True), index=daily.index)
 
-assert (weekly.index.day_of_week <= 4).all()          # decision days are weekdays
+dates = weekly.index
+for i, today in enumerate(dates):
+    row = weekly.iloc[i]
+    past = daily.loc[:today]                         # everything known at the decision
+    # (1) inputs rebuilt from the past only
+    r = past["r"]
+    assert np.isclose(row["rv1"], np.sqrt(r.iloc[-1] ** 2 * 252))
+    assert np.isclose(row["rv5"], np.sqrt((r.iloc[-5:] ** 2).mean() * 252))
+    assert np.isclose(row["rv22"], np.sqrt((r.iloc[-22:] ** 2).mean() * 252))
+    assert np.isclose(row["vix"], past["vix"].iloc[-1] / 100)
+    assert np.isclose(row["rf_next"], past["irx"].iloc[-1] / 100 / 52)
+    this_week = r[r.index > (dates[i - 1] if i > 0 else today - pd.Timedelta(days=7))]
+    assert np.isclose(row["ret_past"], this_week.sum())
+    # (2) target and return from the days after today, up to the next decision day
+    nxt = daily[(daily.index > today) & (daily.index <= row["target_end"])]
+    assert len(nxt) == row["n_days_next"] and nxt.index[0] > today
+    assert np.isclose(row["target_vol"], np.sqrt((nxt["r"] ** 2).mean() * 252))
+    assert np.isclose(row["ret_next"], nxt["sp500tr"].iloc[-1] / past["sp500tr"].iloc[-1] - 1)
+    # (3) decision day = last trading day of its calendar week
+    assert last_of_week[today] and last_of_week[row["target_end"]]
+
 assert weekly.index.is_monotonic_increasing and weekly.index.is_unique
-print("All timing checks passed.")
+print(f"All timing checks passed on all {len(weekly)} weeks.")
+print(f"Decision days that were not a Friday (Friday holiday): {(weekly.index.day_of_week != 4).sum()}")
+
+# %% [markdown]
+# **Data quality note.** A few days in the Yahoo index show exactly zero change, where the real index moved (a stale
+# price). Weekly returns are unaffected (the move shows up the next day); only the split of volatility between two
+# days is slightly off. We report them and keep them.
+
+# %%
+zero = daily.index[daily["r"] == 0]
+print(f"Days with exactly zero S&P change: {len(zero)} ->", [d.date().isoformat() for d in zero])
 
 # %% [markdown]
 # ## 7. Sanity checks on the dataset
-# Does the data look like the real market? We expect roughly 1,860 weeks, average volatility in the high teens,
-# and spikes in 2008 and March 2020.
+# Does the data look like the real market? We expect roughly 1,860 weeks, average weekly volatility around 15%
+# (a bit below the VIX, which normally sits above realised volatility), and spikes in 2008 and March 2020.
+# Note: the data ends in November 2025, so 2025 is a partial year (January to mid-November).
 
 # %%
 assert weekly.notna().all().all()
@@ -169,7 +195,7 @@ print(weekly[["target_vol", "vix", "rv22"]].describe().round(3))
 print("\nThe five most volatile weeks:")
 print(weekly["target_vol"].nlargest(5).round(2))
 
-assert 0.12 < weekly["target_vol"].mean() < 0.25   # S&P vol is usually 15-20% a year
+assert 0.13 < weekly["target_vol"].mean() < 0.17   # average of weekly vols; below VIX as expected
 assert weekly["target_vol"].max() < 2.0            # even March 2020 stayed below 200%
 
 # %%
