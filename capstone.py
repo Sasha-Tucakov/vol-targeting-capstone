@@ -16,7 +16,7 @@
 
 # %% [markdown]
 # ## 1. Setup
-# Libraries used: pandas and numpy for the data, matplotlib for charts. All of them come pre-installed in Colab.
+# Libraries used: pandas and numpy for the data, matplotlib for charts, PyTorch for the neural networks. All of them come pre-installed in Colab.
 # The fixed seed makes every run give the same numbers.
 
 # %%
@@ -24,6 +24,7 @@ import os, urllib.request
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
+import torch
 from IPython.display import display
 
 SEED = 0
@@ -290,9 +291,15 @@ def calibrate(log_raw, log_target):
     """The level calibration, in log form: the shift that makes mean(forecast) = mean(actual vol) on training data."""
     return np.log(np.exp(log_target).mean()) - np.log(np.exp(log_raw).mean())
 
-def walk_forward(fit):
+train_sharpe = {}   # Sharpe each model achieved on its own training years, per refit
+
+def sharpe_of(forecast, data):
+    excess = portfolio_returns(weights_from(forecast), data) - data["rf_next"]
+    return excess.mean() / excess.std() * np.sqrt(52)
+
+def walk_forward(fit, name):
     """fit(train) returns a function that maps the 5 inputs to a forecast of LOG volatility."""
-    out = []
+    out, train_sharpe[name] = [], []
     for year in TEST_YEARS:
         start = pd.Timestamp(f"{year}-01-01")
         train = weekly[weekly["target_end"] < start]
@@ -302,6 +309,7 @@ def walk_forward(fit):
         predict = fit(train)
         shift = calibrate(np.asarray(predict(train[X_COLS])), train["log_target"].values)   # training data only
         out.append(pd.Series(np.exp(np.asarray(predict(test[X_COLS])) + shift), index=test.index))
+        train_sharpe[name].append(sharpe_of(pd.Series(np.exp(np.asarray(predict(train[X_COLS])) + shift), index=train.index), train))
     return pd.concat(out)
 
 # %% [markdown]
@@ -331,14 +339,140 @@ forecasts = {
     "Constant risk": pd.concat([   # not a forecast model, so no calibration: the S&P's own volatility over the training years
         pd.Series(weekly.loc[weekly["target_end"] < f"{y}-01-01", "ret_next"].std() * np.sqrt(52),
                   index=test.index[test["target_end"].dt.year == y]) for y in TEST_YEARS]),
-    "Trailing-vol rule": walk_forward(fit_trailing),
-    "Linear (HAR-X)": walk_forward(fit_linear),
+    "Trailing-vol rule": walk_forward(fit_trailing, "Trailing-vol rule"),
+    "Linear (HAR-X)": walk_forward(fit_linear, "Linear (HAR-X)"),
 }
 assert all(f.index.equals(test.index) for f in forecasts.values())   # every test week forecast exactly once
 print(f"Test period: decisions from {test.index.min().date()} to {test.index.max().date()} ({len(test)} weeks held in 2007-2025)")
 
 # %% [markdown]
-# ## 11. First results (test period 2007–2025)
+# ## 11. The two neural networks
+# Both networks are **identical**: same inputs (the five above), same size (two hidden layers of 16 units), same random
+# starting points, same training budget and the same tuning procedure. **The only difference is what they are
+# rewarded for during training:**
+#
+# - **AI trained for accuracy:** penalised for how far each forecast is from the actual volatility (mean squared
+#   error of log volatility). This is the standard way to train a forecaster.
+# - **AI trained for money:** its forecasts are turned into portfolio weights (with the same rule and the same level
+#   tune-up as every other model), and it is rewarded for the **Sharpe ratio of that portfolio after trading costs**
+#   over the training years. It never sees a "right answer" for volatility; it only learns which forecasts lead to
+#   better risk-adjusted returns.
+#
+# Two technical details make the money-trained network learnable:
+# - During training the 150% cap is a smooth curve instead of a hard corner (a hard cap gives the network no signal
+#   to learn from once it is reached). The real hard cap is used for all results.
+# - Forecasts are kept between 2% and 300% a year during training, so the arithmetic never breaks.
+#
+# **Tuning, without touching test data.** In each yearly refit, the last two years of the training window are held
+# back as a validation set (with a one-week gap). Each network picks its own number of training rounds and one
+# setting (weight decay: how strongly large weights are discouraged, from 0, 0.0001, 0.001) by **its own goal** on
+# that validation set: lowest error for the accuracy network, highest Sharpe for the money network. It is then
+# retrained on the full training window with those settings.
+#
+# **Five random starts.** Each network is trained from 5 different random starting points and the 5 forecasts are
+# averaged, so one lucky start cannot decide the result.
+
+# %%
+torch.set_num_threads(os.cpu_count() or 1)
+SEEDS, HIDDEN, LR, MAX_EPOCHS, CHECK_EVERY = 5, 16, 0.01, 500, 25
+LOG_LO, LOG_HI = np.log(0.01), np.log(3.0)
+WEIGHT_DECAYS = [0.0, 1e-4, 1e-3]
+
+def init_nets(n_seeds, seed=SEED):
+    """5 small networks stored side by side so they train in one go (each has its own weights)."""
+    torch.manual_seed(seed)
+    def layer(n_in, n_out):
+        lim = 1 / np.sqrt(n_in)   # PyTorch's default starting range
+        return [((torch.rand(n_seeds, n_in, n_out) * 2 - 1) * lim).requires_grad_(),
+                ((torch.rand(n_seeds, 1, n_out) * 2 - 1) * lim).requires_grad_()]
+    return layer(len(X_COLS), HIDDEN) + layer(HIDDEN, HIDDEN) + layer(HIDDEN, 1)
+
+def forward(p, X):
+    h = torch.relu(X @ p[0] + p[1])
+    h = torch.relu(h @ p[2] + p[3])
+    z = (h @ p[4] + p[5]).squeeze(-1)
+    return LOG_LO + (LOG_HI - LOG_LO) * torch.sigmoid(z)   # one log-vol forecast per network per week, kept in 1%-300%
+
+def torch_calibrate(log_raw, log_target):
+    return torch.log(torch.exp(log_target).mean()) - torch.log(torch.exp(log_raw).mean(dim=-1, keepdim=True))
+
+def sharpe_loss(log_fc, y):
+    w = TARGET_VOL / torch.exp(log_fc)
+    w = MAX_W * torch.tanh(w / MAX_W)             # smooth version of the 0-150% cap, for training only
+    turnover = torch.cat([torch.zeros_like(w[..., :1]), (w[..., 1:] - w[..., :-1]).abs()], dim=-1)
+    excess = w * y["ret_next"] + (1 - w) * y["rf_next"] - COST * turnover - y["rf_next"]
+    return -(excess.mean(-1) / (excess.std(-1) + 1e-8))      # one value per network
+
+def loss_per_net(kind, p, X, y, shift=None):
+    raw = forward(p, X)
+    if kind == "accuracy":
+        return ((raw - y["log_target"]) ** 2).mean(-1)
+    # money: apply the level calibration first (computed on this same data unless a shift is given)
+    shift = torch_calibrate(raw, y["log_target"]) if shift is None else shift
+    return sharpe_loss(raw + shift, y)
+
+def to_tensors(d, mean, std):
+    X = torch.tensor(((d[X_COLS] - mean) / std).values, dtype=torch.float32)
+    y = {c: torch.tensor(d[c].values, dtype=torch.float32) for c in ["log_target", "ret_next", "rf_next"]}
+    return X, y
+
+def train_nets(kind, d, wd, epochs, mean, std, val=None):
+    """Train 5 networks on d. If val is given, also return the validation score every CHECK_EVERY rounds."""
+    p = init_nets(SEEDS)
+    opt = torch.optim.Adam(p, lr=LR, weight_decay=wd)
+    X, y = to_tensors(d, mean, std)
+    if val is not None:
+        Xv, yv = to_tensors(val, mean, std)
+    scores = []
+    for epoch in range(1, epochs + 1):
+        opt.zero_grad()
+        loss_per_net(kind, p, X, y).sum().backward()   # the 5 networks share nothing, so summing trains each separately
+        opt.step()
+        if val is not None and epoch % CHECK_EVERY == 0:
+            with torch.no_grad():
+                shift = torch_calibrate(forward(p, X), y["log_target"]) if kind == "money" else None
+                scores.append(loss_per_net(kind, p, Xv, yv, shift).mean().item())
+    return p, scores
+
+def fit_nn(kind, weight_decays=WEIGHT_DECAYS):
+    def fit(train):
+        mean, std = train[X_COLS].mean(), train[X_COLS].std()      # input scaling from training data only
+        # validation = last 2 years of the training window, after a one-week gap
+        val_start = train.index[-1] - pd.DateOffset(years=2)
+        tr = train[train["target_end"] < val_start]
+        va = train[train.index > tr["target_end"].max() + pd.Timedelta(days=7)]
+        best = min(((s, wd, CHECK_EVERY * (i + 1)) for wd in weight_decays
+                    for i, s in enumerate(train_nets(kind, tr, wd, MAX_EPOCHS, mean, std, val=va)[1])))
+        _, wd, epochs = best
+        chosen.append({"model": kind, "test_year": train["target_end"].max().year + 1, "weight_decay": wd, "epochs": epochs})
+        p, _ = train_nets(kind, train, wd, epochs, mean, std)       # retrain on the full window
+        X, y = to_tensors(train, mean, std)
+        with torch.no_grad():
+            seed_shift = torch_calibrate(forward(p, X), y["log_target"])   # put each network on the same scale first
+        def predict(d):
+            with torch.no_grad():
+                Xd = torch.tensor(((d[X_COLS] - mean) / std).values, dtype=torch.float32)
+                return torch.log(torch.exp(forward(p, Xd) + seed_shift).mean(0)).numpy()   # average of the 5
+        return predict
+    return fit
+
+# self-check: the Sharpe loss on a hand example (constant 100% weight -> the S&P's own Sharpe)
+y_toy = {"ret_next": torch.tensor([0.01, -0.02, 0.03]), "rf_next": torch.zeros(3), "log_target": torch.zeros(3)}
+w1 = torch.full((1, 3), np.log(TARGET_VOL / (MAX_W * np.arctanh(1 / MAX_W))))   # forecast that gives exactly w = 1
+ex = y_toy["ret_next"]
+assert torch.isclose(sharpe_loss(w1, y_toy)[0], -(ex.mean() / ex.std()), atol=1e-4)
+
+# %%
+import time
+chosen = []
+t0 = time.time()
+forecasts["AI trained for accuracy"] = walk_forward(fit_nn("accuracy"), "AI trained for accuracy")
+forecasts["AI trained for money"] = walk_forward(fit_nn("money"), "AI trained for money")
+print(f"Both networks trained on all {len(TEST_YEARS)} years in {(time.time() - t0) / 60:.1f} minutes")
+pd.DataFrame(chosen).pivot(index="test_year", columns="model", values=["weight_decay", "epochs"])
+
+# %% [markdown]
+# ## 12. Results (test period 2007–2025)
 # **Main table**, after trading costs. The second table repeats it with no costs, to show how much trading costs matter.
 
 # %%
@@ -365,3 +499,33 @@ print("Before costs:"); display(results_table(forecasts, cost=0).style.format(fm
 accuracy = pd.Series({name: np.sqrt(((np.log(f) - test["log_target"]) ** 2).mean()) for name, f in forecasts.items()},
                      name="RMSE (log vol)")
 accuracy.round(3)
+
+# %% [markdown]
+# ## 13. Training years vs test years
+# How well did each model do on the years it was trained on, compared with the years it had never seen? A big gap
+# means the model memorised the past instead of learning something that lasts ("overfitting").
+
+# %%
+overfit = pd.DataFrame({
+    "Sharpe in training years (avg of refits)": {k: np.mean(v) for k, v in train_sharpe.items()},
+    "Sharpe in test years": main["Sharpe"],
+}).dropna()
+overfit.round(2)
+
+# %% [markdown]
+# ## 14. Robustness check: stronger regularisation for both networks
+# Could the money-trained network do better if it were held back harder from memorising? Here both networks are
+# retrained with a stronger weight-decay menu (0.001, 0.01, 0.1) instead of (0, 0.0001, 0.001), everything else
+# unchanged. This check was added after seeing the main results, so it is reported separately and does not replace them.
+
+# %%
+STRONG = [1e-3, 1e-2, 1e-1]
+chosen = []
+robust = {
+    "AI for accuracy (strong reg.)": walk_forward(fit_nn("accuracy", STRONG), "AI for accuracy (strong reg.)"),
+    "AI for money (strong reg.)": walk_forward(fit_nn("money", STRONG), "AI for money (strong reg.)"),
+}
+robust_table = results_table(robust).drop(index="Buy & hold")
+robust_table["Sharpe in training years"] = [np.mean(train_sharpe[k]) for k in robust_table.index]
+robust_table["RMSE (log vol)"] = [np.sqrt(((np.log(f) - test["log_target"]) ** 2).mean()) for f in robust.values()]
+display(robust_table.round(3))
