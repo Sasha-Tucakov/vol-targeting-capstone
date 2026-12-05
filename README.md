@@ -8,7 +8,7 @@ accuracy, once it is used to manage a real portfolio?
 ## Run it
 Open `capstone.ipynb` in Google Colab (File → Open notebook → GitHub, paste this repository's URL) and choose
 Runtime → Run all. It needs no upload and no login: the data is read from `data/market.csv` in this repository.
-A full run takes about 10–20 minutes on a free Colab CPU, most of it training the neural networks.
+A full run takes roughly 30 minutes on a free Colab CPU (about 15 on a 4-core machine), almost all of it training the neural networks. Every output is already saved in the notebook, so it can be read without running it.
 
 To run locally: `pip install -r requirements.txt`, then open `capstone.ipynb` in Jupyter and run all cells.
 

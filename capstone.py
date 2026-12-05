@@ -186,7 +186,7 @@ print(f"Days with exactly zero S&P change: {len(zero)} ->", [d.date().isoformat(
 # ## 7. Sanity checks on the dataset
 # Does the data look like the real market? We expect roughly 1,860 weeks, average weekly volatility around 15%
 # (a bit below the VIX, which normally sits above realised volatility), and spikes in 2008 and March 2020.
-# Note: the data ends in November 2025, so 2025 is a partial year (January to mid-November).
+# Note: the data ends in November 2025, so 2025 is a partial year (January to November).
 
 # %%
 assert weekly.notna().all().all()
@@ -374,10 +374,10 @@ print(f"Test period: decisions from {test.index.min().date()} to {test.index.max
 #
 # Three technical details:
 # - **Both networks' raw forecasts are kept between 3% and 100% a year**, the range weekly S&P volatility stayed in
-#   during almost 99% of weeks since 1990 (the level tune-up is applied afterwards, so final forecasts can move a
-#   little outside it). Without this limit, a first version of the money-trained network forecast an impossible 0.3%
-#   in most weeks, so the portfolio sat at maximum leverage. The limit rules out impossible numbers. It does not stop
-#   the network from jumping between the two ends of the range, and section 18 shows that it still does.
+#   during 98.8% of weeks since 1990 (the level tune-up is applied afterwards, so final forecasts can move a little
+#   outside it). The limit rules out impossible numbers, such as a 0.3% forecast that would put the portfolio at
+#   maximum leverage. It does not stop the network from jumping between the two ends of the range, and section 18
+#   shows that the money network still does. Section 14 reruns it with a much wider range (1% to 300%).
 # - During training the 150% cap is a smooth curve instead of a hard corner (a hard cap gives the network no signal
 #   to learn from once it is reached). It is a little gentler than the real rule below the cap; the real hard cap is
 #   used for all tuning scores and all results.
@@ -402,6 +402,7 @@ torch.set_num_threads(os.cpu_count() or 1)
 SEEDS, HIDDEN, LR, MAX_EPOCHS, CHECK_EVERY = 5, 16, 0.01, 500, 25
 LOG_LO, LOG_HI = np.log(0.03), np.log(1.0)
 VAL_YEARS = 4
+print(f"Weeks with realised volatility between 3% and 100%: {weekly['target_vol'].between(0.03, 1.0).mean():.1%}")
 WEIGHT_DECAYS = [0.0, 1e-4, 1e-3]
 
 def init_nets(n_seeds, seed=SEED):
@@ -479,7 +480,7 @@ def train_nets(kind, d, wd, epochs, mean, std, val=None):
 
 def fit_nn(kind, weight_decays=WEIGHT_DECAYS):
     def fit(train):
-        # validation = last VAL_YEARS years of the training window, after a one-week gap
+        # validation = last VAL_YEARS years of the training window, after a two-week gap
         val_start = train.index[-1] - pd.DateOffset(years=VAL_YEARS)
         tr = train[train["target_end"] < val_start]
         va = train[train.index > tr["target_end"].max() + pd.Timedelta(days=7)]
@@ -603,8 +604,8 @@ punchline.sort_values("Accuracy rank").round(3)
 # %% [markdown]
 # **A note on the accuracy scores.** The level tune-up matches each model's *average* forecast to the average actual
 # volatility. Measured in logs, as R² is, this leaves every forecast a little too high on average, which lowers all
-# R² values somewhat; it does not change their order. The "Constant risk" forecast (the S&P's past volatility, not a
-# forecast of next week) is the most affected, which is why it scores below zero.
+# R² values somewhat. The "Constant risk" number is the S&P's past volatility, not a forecast of next week, which is
+# why it scores below zero.
 
 # %%
 strategy_returns = {"Buy & hold": test["ret_next"],
@@ -637,7 +638,8 @@ def sharpe_ret(name):
     return ex.mean() / ex.std() * np.sqrt(52)
 
 pairs = [("Trailing-vol rule", "Buy & hold"), ("Trailing-vol rule", "Constant risk"),
-         ("Trailing-vol rule", "Linear (HAR-X)"), ("AI trained for accuracy", "AI trained for money"),
+         ("Trailing-vol rule", "Linear (HAR-X)"), ("Trailing-vol rule", "EWMA (RiskMetrics)"),
+         ("Trailing-vol rule", "AI trained for accuracy"), ("AI trained for accuracy", "AI trained for money"),
          ("Linear (HAR-X)", "AI trained for money"), ("Trailing-vol rule", "AI trained for money")]
 rows = []
 for a, b in pairs:
@@ -689,7 +691,7 @@ plt.show()
 # ## 19. Crisis periods
 # Return and worst fall of each portfolio in three market crises: the 2008 financial crisis (September 2008 to
 # March 2009), the Covid crash (February to April 2020) and the 2022 bear market. Each window uses whole weeks: the
-# weeks whose holding period ends inside it (dates printed below the table).
+# weeks whose holding period ends inside it (dates printed above the table).
 
 # %%
 CRISES = {"2008 crisis": ("2008-09-01", "2009-03-31"), "Covid 2020": ("2020-02-19", "2020-04-30"),
@@ -740,7 +742,7 @@ print("Sharpe ratio under different cost assumptions:"); display(sens.round(2))
 # *(Numbers below are from the reference run. A different machine can shift the networks' figures in the second
 # decimal; the tables above are always the current ones.)*
 #
-# **1. Volatility targeting cut the crashes; its Sharpe gain is too small to be sure of.** The trailing-vol rule had
+# **1. Volatility targeting reduced the worst losses; its Sharpe gain is too small to be sure of.** The trailing-vol rule had
 # a Sharpe ratio of 0.67 against 0.58 for buy-and-hold, and its worst fall was −36% against −55%. In the 2008 crisis
 # it lost about 15% while buy-and-hold lost about 35%. Holding less stock does not explain this: the constant-risk
 # portfolio, which aims at the same risk but never changes its share, fell as far as buy-and-hold. The Sharpe gain
@@ -751,9 +753,10 @@ print("Sharpe ratio under different cost assumptions:"); display(sens.round(2))
 # **2. Among the four volatility forecasters, the more accurate ones made less money.** The linear model and the
 # accuracy network explain about 55% of the week-to-week variation in volatility, the EWMA 39% and the trailing rule
 # 36%. Their Sharpe ratios come in the opposite order: trailing rule 0.67, EWMA 0.65, accuracy network 0.61, linear
-# model 0.59. This is the clearest result in the study. The gap between the trailing rule and the linear model is
-# small (0.08) but stable: with 13- and 26-week chunks its bootstrap range stays just above zero, and it holds in both
-# halves of the test period, with no costs, with higher costs and without borrowing (section 20). Trading costs
+# model 0.59. The individual gaps are small. Of the three tested in section 16, only trailing rule against linear
+# model (0.08) has a bootstrap range that stays above zero, just, and only with 13- and 26-week chunks; trailing rule
+# against EWMA (0.02) and against the accuracy network (0.06) could be chance. The ordering itself is consistent: it
+# holds in both halves of the test period, with no costs, with higher costs and without borrowing (section 20). Trading costs
 # explain little of it, because the order is the same before costs. Across all six models the rankings do agree at
 # the bottom: the money network is both the least accurate and the worst performer.
 #
@@ -761,12 +764,12 @@ print("Sharpe ratio under different cost assumptions:"); display(sens.round(2))
 # volatility (21% against a 15% target) and the deepest fall (−62%). It traded five times as often as the trailing
 # rule and sat at the 150% cap in 54% of weeks. On its own training years its Sharpe ratio averaged 1.16, more than
 # double any other model's; on the test years it was the worst. Its weights (section 18) jump between the cap and
-# much lower positions from one week to the next: it learned to time returns from patterns in past weeks, and those
-# patterns did not repeat. Its average leverage is also too high for its risk target, because the level tune-up
-# matches its *average forecast* to the average volatility, and a forecast that swings between extremes produces
-# more leverage on average than a steady one. The result held under two further versions (section 14): with much
+# much lower positions from one week to the next. Its average S&P share (115%) is the same as the accuracy network's,
+# so its extra risk came from how its position moved. The likely explanation, which this notebook does not test
+# directly, is that it learned to time returns from patterns in past weeks that did not repeat. The result held under two further versions (section 14): with much
 # stronger regularisation (Sharpe 0.50) and without the 3%–100% forecast limit (0.39). The bootstrap ranges for the
-# money network against the other models include zero, so the evidence supports "no benefit from training for money"
+# money network against the three models it was tested against (trailing rule, linear model, accuracy network) all
+# include zero, narrowly against the trailing rule, so the evidence supports "no benefit from training for money"
 # and is too weak to show harm.
 #
 # **4. The network added nothing over a linear model.** Given the same five inputs, the accuracy network and the
@@ -776,19 +779,20 @@ print("Sharpe ratio under different cost assumptions:"); display(sens.round(2))
 # **What a fund manager could take from this.** A simple volatility rule protected the portfolio in two of the three
 # crises without lowering returns. A better volatility forecast did not improve it, and an AI rewarded directly for
 # profit chased past returns. Before paying for a more sophisticated model, a fund should check it against the
-# trailing-vol rule on risk-adjusted returns after costs. Every model in this study failed that test.
+# trailing-vol rule on risk-adjusted returns after costs. No model in this study had a higher Sharpe ratio than it.
 
 # %% [markdown]
 # ## 22. Limits of this study
 # - **One market, one period.** Only the S&P 500, 2007 to November 2025 (2025 is a partial year).
 # - **Costs are simplified.** The main results use 5 basis points per unit traded, borrowing at the T-bill rate, and
 #   no allowance for the weight drifting within a week. Section 20 tests higher costs, a borrowing spread and no
-#   borrowing; the order of the strategies did not change.
+#   borrowing. The order among the forecasters stayed the same (trailing rule, EWMA, accuracy network, linear model,
+#   money network), but at higher costs the linear model and the accuracy network fall below buy-and-hold.
 # - **Small networks, limited tuning.** One architecture and one tuned setting (weight decay plus the number of
 #   training rounds). A larger search could change the networks' numbers, though it would also raise the risk of
 #   overfitting that the results already show.
 # - **The money network's design involves choices.** The forecast range, the smooth cap used in training and the
-#   level tune-up all shape what it can learn. Three versions were tested (sections 11 and 14) and all three lost to
+#   level tune-up all shape what it can learn. Three versions were tested (sections 12 and 14) and all three lost to
 #   the accuracy network, but other designs, for example one that outputs the weight directly, were not tried.
 # - **Fixed settings.** The 15% risk target, the 150% cap and weekly rebalancing were set once in advance and not
 #   varied, apart from the no-borrowing check in section 20.
