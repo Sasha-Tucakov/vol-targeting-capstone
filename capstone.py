@@ -143,34 +143,54 @@ weekly[FEATURES + ["target_vol", "ret_next", "rf_next"]].head()
 #    decision day, so they cover exactly the same days. The holding return is also checked against raw prices.
 # 3. Each decision day really is the last trading day of its calendar week (checked with a second, independent
 #    calendar method).
+#
+# Then the check itself is tested: it is run on four deliberately broken copies of the data, each using next week's
+# information, and must reject all four.
 
 # %%
 iso = daily.index.isocalendar()
 last_of_week = pd.Series(np.append(iso["week"].values[1:] != iso["week"].values[:-1], True), index=daily.index)
 
-dates = weekly.index
-for i, today in enumerate(dates):
-    row = weekly.iloc[i]
-    past = daily.loc[:today]                         # everything known at the decision
-    # (1) inputs rebuilt from the past only
-    r = past["r"]
-    assert np.isclose(row["rv1"], np.sqrt(r.iloc[-1] ** 2 * 252))
-    assert np.isclose(row["rv5"], np.sqrt((r.iloc[-5:] ** 2).mean() * 252))
-    assert np.isclose(row["rv22"], np.sqrt((r.iloc[-22:] ** 2).mean() * 252))
-    assert np.isclose(row["vix"], past["vix"].iloc[-1] / 100)
-    assert np.isclose(row["rf_next"], past["irx"].iloc[-1] / 100 / 52)
-    this_week = r[r.index > (dates[i - 1] if i > 0 else today - pd.Timedelta(days=7))]
-    assert np.isclose(row["ret_past"], this_week.sum())
-    # (2) target and return from the days after today, up to the next decision day
-    nxt = daily[(daily.index > today) & (daily.index <= row["target_end"])]
-    assert len(nxt) == row["n_days_next"] and nxt.index[0] > today
-    assert np.isclose(row["target_vol"], np.sqrt((nxt["r"] ** 2).mean() * 252))
-    assert np.isclose(row["ret_next"], nxt["sp500tr"].iloc[-1] / past["sp500tr"].iloc[-1] - 1)
-    # (3) decision day = last trading day of its calendar week
-    assert last_of_week[today] and last_of_week[row["target_end"]]
+def check_no_leak(w):
+    dates = w.index
+    for i, today in enumerate(dates):
+        row = w.iloc[i]
+        past = daily.loc[:today]                         # everything known at the decision
+        # (1) inputs rebuilt from the past only
+        r = past["r"]
+        assert np.isclose(row["rv1"], np.sqrt(r.iloc[-1] ** 2 * 252))
+        assert np.isclose(row["rv5"], np.sqrt((r.iloc[-5:] ** 2).mean() * 252))
+        assert np.isclose(row["rv22"], np.sqrt((r.iloc[-22:] ** 2).mean() * 252))
+        assert np.isclose(row["vix"], past["vix"].iloc[-1] / 100)
+        assert np.isclose(row["rf_next"], past["irx"].iloc[-1] / 100 / 52)
+        this_week = r[r.index > (dates[i - 1] if i > 0 else today - pd.Timedelta(days=7))]
+        assert np.isclose(row["ret_past"], this_week.sum())
+        # (2) target and return from the days after today, up to the next decision day
+        nxt = daily[(daily.index > today) & (daily.index <= row["target_end"])]
+        assert len(nxt) == row["n_days_next"] and nxt.index[0] > today
+        assert np.isclose(row["target_vol"], np.sqrt((nxt["r"] ** 2).mean() * 252))
+        assert np.isclose(row["ret_next"], nxt["sp500tr"].iloc[-1] / past["sp500tr"].iloc[-1] - 1)
+        # (3) decision day = last trading day of its calendar week
+        assert last_of_week[today] and last_of_week[row["target_end"]]
 
+check_no_leak(weekly)
 assert weekly.index.is_monotonic_increasing and weekly.index.is_unique
 print(f"All timing checks passed on all {len(weekly)} weeks.")
+
+# Test of the test: four deliberately broken copies of the data, each sneaking in next week's information.
+# The check must reject every one of them.
+broken = {
+    "past return replaced by next week's": lambda w: w.assign(ret_past=w["ret_past"].shift(-1)),
+    "22-day vol taken from a week later":  lambda w: w.assign(rv22=w["rv22"].shift(-1)),
+    "VIX taken from a week later":         lambda w: w.assign(vix=w["vix"].shift(-1)),
+    "target = this week's vol, not next":  lambda w: w.assign(target_vol=w["rv_week"]),
+}
+for name, corrupt in broken.items():
+    try:
+        check_no_leak(corrupt(weekly.copy()))
+        raise RuntimeError(f"Leak NOT caught: {name}")
+    except AssertionError:
+        print(f"Caught as expected: {name}")
 print(f"Decision days that were not a Friday (Friday holiday): {(weekly.index.day_of_week != 4).sum()}")
 
 # %% [markdown]
@@ -755,8 +775,9 @@ print("Sharpe ratio under different cost assumptions:"); display(sens.round(2))
 # 36%. Their Sharpe ratios come in the opposite order: trailing rule 0.67, EWMA 0.65, accuracy network 0.61, linear
 # model 0.59. The individual gaps are small. Of the three tested in section 16, only trailing rule against linear
 # model (0.08) has a bootstrap range that stays above zero, just, and only with 13- and 26-week chunks; trailing rule
-# against EWMA (0.02) and against the accuracy network (0.06) could be chance. The ordering itself is consistent: it
-# holds in both halves of the test period, with no costs, with higher costs and without borrowing (section 20). Trading costs
+# against EWMA (0.02) and against the accuracy network (0.06) could be chance. The pattern is consistent, though: the
+# trailing rule beat both the linear model and the accuracy network in each half of the test period, with no costs,
+# with higher costs and without borrowing (section 20). Trading costs
 # explain little of it, because the order is the same before costs. Across all six models the rankings do agree at
 # the bottom: the money network is both the least accurate and the worst performer.
 #
@@ -786,8 +807,9 @@ print("Sharpe ratio under different cost assumptions:"); display(sens.round(2))
 # - **One market, one period.** Only the S&P 500, 2007 to November 2025 (2025 is a partial year).
 # - **Costs are simplified.** The main results use 5 basis points per unit traded, borrowing at the T-bill rate, and
 #   no allowance for the weight drifting within a week. Section 20 tests higher costs, a borrowing spread and no
-#   borrowing. The order among the forecasters stayed the same (trailing rule, EWMA, accuracy network, linear model,
-#   money network), but at higher costs the linear model and the accuracy network fall below buy-and-hold.
+#   borrowing. The trailing rule stayed ahead of the linear model and the accuracy network in every scenario. At
+#   10 bps or with the borrowing spread the linear model falls below buy-and-hold, and at 20 bps the accuracy network
+#   does too.
 # - **Small networks, limited tuning.** One architecture and one tuned setting (weight decay plus the number of
 #   training rounds). A larger search could change the networks' numbers, though it would also raise the risk of
 #   overfitting that the results already show.
