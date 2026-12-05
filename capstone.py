@@ -230,13 +230,14 @@ plt.show()
 # %%
 TARGET_VOL, MAX_W, COST = 0.15, 1.5, 0.0005
 
-def weights_from(forecast):
-    return (TARGET_VOL / forecast).clip(0, MAX_W)
+def weights_from(forecast, max_w=MAX_W):
+    return (TARGET_VOL / forecast).clip(0, max_w)
 
-def portfolio_returns(w, data, cost=COST):
+def portfolio_returns(w, data, cost=COST, borrow_spread=0.0):
     # shortcut: turnover ignores weight drift within the week and the first week's entry trade; both are small, upgrade if costs matter
     turnover = w.diff().abs().fillna(0)
-    return w * data["ret_next"] + (1 - w) * data["rf_next"] - cost * turnover
+    borrowed = (w - 1).clip(lower=0)            # share above 100% is borrowed; a spread (annual) can be added on it
+    return w * data["ret_next"] + (1 - w) * data["rf_next"] - cost * turnover - borrowed * borrow_spread / 52
 
 def summary(ret, data, w):
     excess = ret - data["rf_next"]
@@ -248,6 +249,7 @@ def summary(ret, data, w):
         "Volatility": ret.std() * np.sqrt(52),
         "Max drawdown": (wealth / wealth.cummax() - 1).min(),
         "Avg weight": w.mean(),
+        "Weeks at 150% cap": (w >= MAX_W).mean(),
         "Turnover/yr": w.diff().abs().sum() / years,
     })
 
@@ -304,7 +306,7 @@ def sharpe_of(forecast, data):
     return excess.mean() / excess.std() * np.sqrt(52)
 
 def walk_forward(fit, name):
-    """fit(train) returns a function that maps the 5 inputs to a forecast of LOG volatility."""
+    """fit(train) returns a function that maps the model inputs to a forecast of LOG volatility."""
     out, train_sharpe[name] = [], []
     for year in TEST_YEARS:
         start = pd.Timestamp(f"{year}-01-01")
@@ -371,11 +373,11 @@ print(f"Test period: decisions from {test.index.min().date()} to {test.index.max
 #   better risk-adjusted returns.
 #
 # Three technical details:
-# - **Both networks can only forecast between 3% and 100% a year**, the range weekly S&P volatility has stayed in
-#   99% of the time since 1990. Without this limit, a first version of the money-trained network stopped forecasting
-#   volatility at all: it forecast an impossible 0.3% most weeks (so the portfolio sat at maximum leverage) and a huge
-#   number in a few weeks (to keep its average "right"), turning itself into an on/off switch that did not work on
-#   new data. The limit keeps it a volatility forecaster, like the other models.
+# - **Both networks' raw forecasts are kept between 3% and 100% a year**, the range weekly S&P volatility stayed in
+#   during almost 99% of weeks since 1990 (the level tune-up is applied afterwards, so final forecasts can move a
+#   little outside it). Without this limit, a first version of the money-trained network forecast an impossible 0.3%
+#   in most weeks, so the portfolio sat at maximum leverage. The limit rules out impossible numbers. It does not stop
+#   the network from jumping between the two ends of the range, and section 18 shows that it still does.
 # - During training the 150% cap is a smooth curve instead of a hard corner (a hard cap gives the network no signal
 #   to learn from once it is reached). It is a little gentler than the real rule below the cap; the real hard cap is
 #   used for all tuning scores and all results.
@@ -383,10 +385,14 @@ print(f"Test period: decisions from {test.index.min().date()} to {test.index.max
 #   is later used with.
 #
 # **Tuning, without touching test data.** In each yearly refit, the last four years of the training window are held
-# back as a validation set (with a one-week gap). Each network picks its own number of training rounds and one
+# back as a validation set (with a two-week gap). Each network picks its own number of training rounds and one
 # setting (weight decay: how strongly large weights are discouraged, from 0, 0.0001, 0.001) by **its own goal** on
 # that validation set: lowest error for the accuracy network, highest Sharpe for the money network. It is then
 # retrained on the full training window with those settings.
+#
+# **Note:** the money network often picks the earliest checkpoint (25 rounds): on validation data its Sharpe ratio was
+# usually best before much training had happened, an early sign that what it learns from the training years does
+# not carry over.
 #
 # **Five random starts.** Each network is trained from 5 different random starting points and the 5 forecasts are
 # averaged, so one lucky start cannot decide the result. Tuning scores the averaged forecast, exactly as it is used.
@@ -399,7 +405,9 @@ VAL_YEARS = 4
 WEIGHT_DECAYS = [0.0, 1e-4, 1e-3]
 
 def init_nets(n_seeds, seed=SEED):
-    """5 small networks stored side by side so they train in one go (each has its own weights)."""
+    """5 small networks stored side by side so they train in one go (each has its own weights).
+    Each network is: 5 inputs -> 16 units -> 16 units -> 1 output, like keras Sequential([Dense(16, relu),
+    Dense(16, relu), Dense(1)]). The weights of all 5 are kept in arrays with one slice per network."""
     torch.manual_seed(seed)
     def layer(n_in, n_out):
         lim = 1 / np.sqrt(n_in)   # PyTorch's default starting range
@@ -408,17 +416,19 @@ def init_nets(n_seeds, seed=SEED):
     return layer(len(X_COLS), HIDDEN) + layer(HIDDEN, HIDDEN) + layer(HIDDEN, 1)
 
 def forward(p, X):
-    h = torch.relu(X @ p[0] + p[1])
-    h = torch.relu(h @ p[2] + p[3])
-    z = (h @ p[4] + p[5]).squeeze(-1)
+    h = torch.relu(X @ p[0] + p[1])      # hidden layer 1: weighted sum of the inputs, negatives set to zero (ReLU)
+    h = torch.relu(h @ p[2] + p[3])      # hidden layer 2: the same again
+    z = (h @ p[4] + p[5]).squeeze(-1)    # output layer: one number per week
     return LOG_LO + (LOG_HI - LOG_LO) * torch.sigmoid(z)   # one log-vol forecast per network per week, kept in 3%-100%
 
 def torch_calibrate(log_raw, log_target):
+    # the level tune-up of section 9, one shift per network: makes mean(forecast) = mean(actual vol) on this data
     return torch.log(torch.exp(log_target).mean()) - torch.log(torch.exp(log_raw).mean(dim=-1, keepdim=True))
 
 def sharpe_loss(log_fc, y):
     w = TARGET_VOL / torch.exp(log_fc)
-    w = MAX_W * torch.tanh(w / MAX_W)             # smooth version of the 0-150% cap, for training only
+    w = MAX_W * torch.tanh(w / MAX_W)             # smooth version of the 0-150% cap, for training only:
+                                                  # rises like w for small weights and bends gently towards 150%
     turnover = torch.cat([torch.zeros_like(w[..., :1]), (w[..., 1:] - w[..., :-1]).abs()], dim=-1)
     excess = w * y["ret_next"] + (1 - w) * y["rf_next"] - COST * turnover - y["rf_next"]
     return -(excess.mean(-1) / (excess.std(-1) + 1e-8))      # one value per network
@@ -518,7 +528,7 @@ def results_table(forecasts, cost=COST):
     return pd.DataFrame(rows).T
 
 fmt = {"Sharpe": "{:.2f}", "Annual return": "{:.1%}", "Volatility": "{:.1%}", "Max drawdown": "{:.1%}",
-       "Avg weight": "{:.0%}", "Turnover/yr": "{:.1f}"}
+       "Avg weight": "{:.0%}", "Weeks at 150% cap": "{:.0%}", "Turnover/yr": "{:.1f}"}
 main = results_table(forecasts)
 print("After costs:"); display(main.style.format(fmt))
 print("Before costs:"); display(results_table(forecasts, cost=0).style.format(fmt))
@@ -554,10 +564,12 @@ overfit = pd.DataFrame({
 overfit.round(2)
 
 # %% [markdown]
-# ## 14. Robustness check: stronger regularisation for both networks
-# Could the money-trained network do better if it were held back harder from memorising? Here both networks are
-# retrained with a stronger weight-decay menu (0.001, 0.01, 0.1) instead of (0, 0.0001, 0.001), everything else
-# unchanged. This check was added after seeing the main results, so it is reported separately and does not replace them.
+# ## 14. Robustness checks on the networks
+# Two checks, both added after seeing the main results, so they are reported separately and do not replace them:
+# 1. **Stronger regularisation:** could the money network do better if it were held back harder from memorising?
+#    Both networks are retrained with a stronger weight-decay menu (0.001, 0.01, 0.1) instead of (0, 0.0001, 0.001).
+# 2. **No forecast limit:** the money network retrained with its raw forecasts allowed between 1% and 300% a year
+#    instead of 3% to 100%.
 
 # %%
 STRONG = [1e-3, 1e-2, 1e-1]
@@ -566,6 +578,10 @@ robust = {
     "AI for accuracy (strong reg.)": walk_forward(fit_nn("accuracy", STRONG), "AI for accuracy (strong reg.)"),
     "AI for money (strong reg.)": walk_forward(fit_nn("money", STRONG), "AI for money (strong reg.)"),
 }
+# The money network without the 3%-100% limit (range 1%-300%, everything else as in section 11)
+LOG_LO, LOG_HI = np.log(0.01), np.log(3.0)
+robust["AI for money (no 3-100% limit)"] = walk_forward(fit_nn("money"), "AI for money (no 3-100% limit)")
+LOG_LO, LOG_HI = np.log(0.03), np.log(1.0)   # restore
 robust_table = results_table(robust).drop(index="Buy & hold")
 robust_table["Sharpe in training years"] = [np.mean(train_sharpe[k]) for k in robust_table.index]
 robust_table["R² (log vol)"] = [r2(f) for f in robust.values()]
@@ -573,54 +589,81 @@ display(robust_table.round(3))
 
 # %% [markdown]
 # ## 15. Does the most accurate forecast make the most money?
-# The punchline table: each model's forecast error next to the money its portfolio made. If accuracy were what
-# mattered, the two rankings would match.
+# The punchline table: each model's forecast accuracy next to the money its portfolio made. If accuracy were all
+# that mattered, the two rankings would match. (Equal values share a rank. The linear model and the accuracy network
+# are effectively tied on accuracy: they differ only in the third decimal.)
 
 # %%
 punchline = pd.DataFrame({"Forecast accuracy (R², higher = better)": accuracy,
                           "Sharpe ratio after costs": main["Sharpe"].drop("Buy & hold")})
-punchline["Accuracy rank"] = punchline.iloc[:, 0].rank(ascending=False).astype(int)
-punchline["Money rank"] = punchline.iloc[:, 1].rank(ascending=False).astype(int)
+punchline["Accuracy rank"] = punchline.iloc[:, 0].round(2).rank(ascending=False, method="min").astype(int)
+punchline["Money rank"] = punchline.iloc[:, 1].round(2).rank(ascending=False, method="min").astype(int)
 punchline.sort_values("Accuracy rank").round(3)
+
+# %% [markdown]
+# **A note on the accuracy scores.** The level tune-up matches each model's *average* forecast to the average actual
+# volatility. Measured in logs, as R² is, this leaves every forecast a little too high on average, which lowers all
+# R² values somewhat; it does not change their order. The "Constant risk" forecast (the S&P's past volatility, not a
+# forecast of next week) is the most affected, which is why it scores below zero.
+
+# %%
+strategy_returns = {"Buy & hold": test["ret_next"],
+                    **{k: portfolio_returns(weights_from(f), test) for k, f in forecasts.items()}}
 
 # %% [markdown]
 # ## 16. Is the difference real, or luck?
 # Nineteen years of weekly returns is still a small sample, so two Sharpe ratios can differ by chance. A **block
-# bootstrap** estimates how much: it rebuilds thousands of alternative histories by stitching together random
-# 6-week chunks of the real test period (chunks, not single weeks, so calm and stormy spells stay together), and
-# recomputes the Sharpe difference in each. The same chunks are used for both strategies, so they are compared on
-# identical market conditions. If the 95% range of the difference contains zero, we cannot claim either is better.
+# bootstrap** estimates how much: it rebuilds 5,000 alternative histories by stitching together random chunks of the
+# real test period (chunks, not single weeks, so calm and stormy spells stay together), and recomputes the Sharpe
+# difference in each. The same chunks are used for both strategies, so they are compared on identical market
+# conditions.
+#
+# **How to read it:** if the 95% range of the difference does not include zero, the difference is unlikely to be luck.
+# Volatility regimes can last months, so the test is repeated with chunks of 6, 13 (a quarter) and 26 weeks.
 
 # %%
-def bootstrap_sharpe_diff(name_a, name_b, block=6, n=5000, seed=SEED):
+def bootstrap_sharpe_diff(name_a, name_b, block, n=5000, seed=SEED):
     rng = np.random.default_rng(seed)
-    ex = {k: (portfolio_returns(weights_from(forecasts[k]), test) - test["rf_next"]).values for k in (name_a, name_b)}
+    ex = {k: (strategy_returns[k] - test["rf_next"]).values for k in (name_a, name_b)}
     T = len(test)
     starts = rng.integers(0, T, size=(n, -(-T // block)))
     idx = ((starts[:, :, None] + np.arange(block)) % T).reshape(n, -1)[:, :T]   # circular blocks, trimmed to T weeks
     sr = {k: v[idx].mean(1) / v[idx].std(1) * np.sqrt(52) for k, v in ex.items()}
-    diff = sr[name_a] - sr[name_b]
-    actual = sharpe_of(forecasts[name_a], test) - sharpe_of(forecasts[name_b], test)
-    lo, hi = np.percentile(diff, [2.5, 97.5])
-    return pd.Series({"Sharpe difference": actual, "95% range low": lo, "95% range high": hi,
-                      "Share of histories where A wins": (diff > 0).mean()}, name=f"{name_a}  vs  {name_b}")
+    lo, hi = np.percentile(sr[name_a] - sr[name_b], [2.5, 97.5])
+    return lo, hi
 
-pairs = [("AI trained for accuracy", "AI trained for money"),
-         ("Linear (HAR-X)", "AI trained for money"),
-         ("Trailing-vol rule", "AI trained for accuracy")]
-boot = pd.DataFrame([bootstrap_sharpe_diff(a, b) for a, b in pairs])
+def sharpe_ret(name):
+    ex = strategy_returns[name] - test["rf_next"]
+    return ex.mean() / ex.std() * np.sqrt(52)
+
+pairs = [("Trailing-vol rule", "Buy & hold"), ("Trailing-vol rule", "Constant risk"),
+         ("Trailing-vol rule", "Linear (HAR-X)"), ("AI trained for accuracy", "AI trained for money"),
+         ("Linear (HAR-X)", "AI trained for money"), ("Trailing-vol rule", "AI trained for money")]
+rows = []
+for a, b in pairs:
+    row = {"Comparison (A vs B)": f"{a} vs {b}", "Sharpe A − B": sharpe_ret(a) - sharpe_ret(b)}
+    for block in (6, 13, 26):
+        lo, hi = bootstrap_sharpe_diff(a, b, block)
+        row[f"95% range, {block}-wk chunks"] = f"{lo:+.2f} to {hi:+.2f}" + ("" if lo < 0 < hi else "  *")
+    rows.append(row)
+boot = pd.DataFrame(rows).set_index("Comparison (A vs B)")
+print("* = the 95% range excludes zero")
 boot.round(2)
 
 # %% [markdown]
-# ## 17. Growth of €1 invested in January 2007
+# ## 17. Growth of €1 invested at the start of 2007
 # Log scale, so equal percentage moves look the same size at any point in time.
 
 # %%
+from matplotlib.ticker import ScalarFormatter
+start_date = test.index[0]                      # the first decision; each return is plotted when it is earned
 fig, ax = plt.subplots(figsize=(10, 4.5))
-ax.plot(test.index, (1 + test["ret_next"]).cumprod(), label="Buy & hold", color="black", lw=1)
-for name, f in forecasts.items():
-    ax.plot(test.index, (1 + portfolio_returns(weights_from(f), test)).cumprod(), label=name, lw=1)
+for name, ret in strategy_returns.items():
+    wealth = pd.concat([pd.Series([1.0], index=[start_date]),
+                        pd.Series((1 + ret).cumprod().values, index=test["target_end"])])
+    ax.plot(wealth.index, wealth, label=name, lw=1, **({"color": "black"} if name == "Buy & hold" else {}))
 ax.set_yscale("log")
+ax.yaxis.set_major_formatter(ScalarFormatter())
 ax.set_ylabel("Value of €1 (log scale)")
 ax.set_title("Growth of €1, 2007-2025, after trading costs")
 ax.legend(fontsize=8)
@@ -628,8 +671,9 @@ plt.show()
 
 # %% [markdown]
 # ## 18. How the two networks behave differently
-# The share of the portfolio in the S&P each week. This shows *why* the results differ: how often each network
-# moves, and how early it cuts risk before a crash.
+# The share of the portfolio in the S&P each week. This shows *why* the results differ: the accuracy network moves
+# its position gradually, while the money network jumps between the 150% cap and much lower positions from week to
+# week.
 
 # %%
 fig, axes = plt.subplots(2, 1, figsize=(10, 5), sharex=True)
@@ -644,7 +688,8 @@ plt.show()
 # %% [markdown]
 # ## 19. Crisis periods
 # Return and worst fall of each portfolio in three market crises: the 2008 financial crisis (September 2008 to
-# March 2009), the Covid crash (19 February to 30 April 2020) and the 2022 bear market (calendar year).
+# March 2009), the Covid crash (February to April 2020) and the 2022 bear market. Each window uses whole weeks: the
+# weeks whose holding period ends inside it (dates printed below the table).
 
 # %%
 CRISES = {"2008 crisis": ("2008-09-01", "2009-03-31"), "Covid 2020": ("2020-02-19", "2020-04-30"),
@@ -655,61 +700,97 @@ def period_stats(ret):
     return wealth.iloc[-1] - 1, (wealth / wealth.cummax() - 1).min()
 
 rows = {}
-all_returns = {"Buy & hold": test["ret_next"], **{k: portfolio_returns(weights_from(f), test) for k, f in forecasts.items()}}
-for name, ret in all_returns.items():
-    for crisis, (a, b) in CRISES.items():
-        held = ret[(test["target_end"] >= a) & (test["target_end"] <= b)]   # weeks whose holding period ends in the window
-        r, fall = period_stats(held)
+for crisis, (a, b) in CRISES.items():
+    in_window = (test["target_end"] >= a) & (test["target_end"] <= b)
+    held = test.index[in_window]
+    print(f"{crisis}: held from {held[0].date()} to {test.loc[held[-1], 'target_end'].date()} ({in_window.sum()} weeks)")
+    for name, ret in strategy_returns.items():
+        r, fall = period_stats(ret[in_window])
         rows.setdefault(name, {}).update({(crisis, "Return"): r, (crisis, "Worst fall"): fall})
 crisis_table = pd.DataFrame(rows).T
 crisis_table.style.format("{:.1%}")
 
 # %% [markdown]
-# ## 20. What the results say
+# ## 20. Robustness: sub-periods and different cost assumptions
+# Do the conclusions depend on the period or on the cost assumptions? The first table splits the test into two
+# halves. The second recomputes every Sharpe ratio under harsher assumptions: higher trading costs, a 1% a year extra
+# cost on borrowed money, and no borrowing at all (S&P share capped at 100%).
+
+# %%
+halves = {"2007-2015": test["target_end"].dt.year <= 2015, "2016-2025": test["target_end"].dt.year >= 2016}
+sub = pd.DataFrame({h: {k: (r[m] - test["rf_next"][m]).mean() / (r[m] - test["rf_next"][m]).std() * np.sqrt(52)
+                        for k, r in strategy_returns.items()} for h, m in halves.items()})
+print("Sharpe ratio after costs, by half:"); display(sub.round(2))
+
+def sharpe_under(f, **kw):
+    max_w = kw.pop("max_w", MAX_W)
+    r = portfolio_returns(weights_from(f, max_w), test, **kw)
+    ex = r - test["rf_next"]
+    return ex.mean() / ex.std() * np.sqrt(52)
+
+scenarios = {"No costs": dict(cost=0), "5 bps (main)": dict(), "10 bps": dict(cost=0.001),
+             "20 bps": dict(cost=0.002), "5 bps + 1%/yr borrowing spread": dict(borrow_spread=0.01),
+             "5 bps, no borrowing (cap 100%)": dict(max_w=1.0)}
+sens = pd.DataFrame({sc: {k: sharpe_under(f, **dict(kw)) for k, f in forecasts.items()} for sc, kw in scenarios.items()})
+sens.loc["Buy & hold"] = sharpe_ret("Buy & hold")
+print("Sharpe ratio under different cost assumptions:"); display(sens.round(2))
+
+# %% [markdown]
+# ## 21. What the results say
 # *(Numbers below are from the reference run. A different machine can shift the networks' figures in the second
 # decimal; the tables above are always the current ones.)*
 #
-# **Volatility targeting works, and the gain comes from timing.** Every strategy that adjusts its S&P share to a
-# volatility forecast had a higher Sharpe ratio than buy-and-hold (0.58) except the money-trained network. In the
-# 2008 crisis the trailing-vol rule lost about 15% while buy-and-hold lost about 35%. Holding less stock does not
-# explain this: the constant-risk portfolio, set to the same 15% target but never changing its share, lost as much
-# as buy-and-hold in 2008 and had the lowest Sharpe ratio of all (0.54).
+# **1. Volatility targeting cut the crashes; its Sharpe gain is too small to be sure of.** The trailing-vol rule had
+# a Sharpe ratio of 0.67 against 0.58 for buy-and-hold, and its worst fall was −36% against −55%. In the 2008 crisis
+# it lost about 15% while buy-and-hold lost about 35%. Holding less stock does not explain this: the constant-risk
+# portfolio, which aims at the same risk but never changes its share, fell as far as buy-and-hold. The Sharpe gain
+# itself is not statistically secure: the bootstrap range for trailing rule minus buy-and-hold runs from about −0.13
+# to +0.31 (section 16). The protection is also uneven. In the Covid crash, which came within days, the trailing rule
+# lost slightly more than buy-and-hold over the period (−18% against −16%), although its worst fall was smaller.
 #
-# **The most accurate forecasts did not make the most money.** The linear model and the accuracy-trained network
-# explain about 55% of the variation in weekly volatility, against about 36% for the trailing-vol rule. Yet the
-# trailing-vol rule had the best Sharpe ratio (0.67) and the linear model one of the lowest (0.59). The accuracy
-# ranking and the money ranking come out almost reversed. Trading costs are a small part of the story: the accurate
-# models trade about twice as often, but before costs the order is the same. A forecast that is closer on an average
-# week can still be worse in the few weeks that move the portfolio most. The crisis table points that way: in 2008
-# the trailing rule lost about 15%, the linear model about 18%.
+# **2. Among the four volatility forecasters, the more accurate ones made less money.** The linear model and the
+# accuracy network explain about 55% of the week-to-week variation in volatility, the EWMA 39% and the trailing rule
+# 36%. Their Sharpe ratios come in the opposite order: trailing rule 0.67, EWMA 0.65, accuracy network 0.61, linear
+# model 0.59. This is the clearest result in the study. The gap between the trailing rule and the linear model is
+# small (0.08) but stable: with 13- and 26-week chunks its bootstrap range stays just above zero, and it holds in both
+# halves of the test period, with no costs, with higher costs and without borrowing (section 20). Trading costs
+# explain little of it, because the order is the same before costs. Across all six models the rankings do agree at
+# the bottom: the money network is both the least accurate and the worst performer.
 #
-# **Training directly for money did worse.** The money-trained network had the lowest Sharpe ratio (about
-# 0.42), the highest volatility (about 21% against a 15% target) and the deepest loss (about −62%), and it traded
-# five times as often as the trailing rule. On its own training years its Sharpe ratio averaged about 1.2, double
-# anything else. It learned patterns in past returns that did not repeat. A first version without the 3%–100% limit
-# behaved the same way (Sharpe 0.48), and so did a version with much stronger regularisation (section 14). An
-# accuracy goal ties the network to a measurable right answer each week; a profit goal leaves it free to fit noise in
-# about 900 weekly returns.
+# **3. Training directly for money did worse.** The money network had the lowest Sharpe ratio (0.42), the highest
+# volatility (21% against a 15% target) and the deepest fall (−62%). It traded five times as often as the trailing
+# rule and sat at the 150% cap in 54% of weeks. On its own training years its Sharpe ratio averaged 1.16, more than
+# double any other model's; on the test years it was the worst. Its weights (section 18) jump between the cap and
+# much lower positions from one week to the next: it learned to time returns from patterns in past weeks, and those
+# patterns did not repeat. Its average leverage is also too high for its risk target, because the level tune-up
+# matches its *average forecast* to the average volatility, and a forecast that swings between extremes produces
+# more leverage on average than a steady one. The result held under two further versions (section 14): with much
+# stronger regularisation (Sharpe 0.50) and without the 3%–100% forecast limit (0.39). The bootstrap ranges for the
+# money network against the other models include zero, so the evidence supports "no benefit from training for money"
+# and is too weak to show harm.
 #
-# **How sure can we be?** The bootstrap (section 16) puts the accuracy network ahead of the money network in about
-# 91% of the simulated histories, and the trailing rule ahead of the accuracy network in about 91% as well. Neither
-# gap clears the usual 95% bar. Nineteen years of weekly data is not enough to call either difference certain, so the
-# fair conclusion is that training for money gave no benefit, and the simplest rule did at least as well as any model.
+# **4. The network added nothing over a linear model.** Given the same five inputs, the accuracy network and the
+# linear model reached the same accuracy (R² 0.549 and 0.550) and similar Sharpe ratios (0.61 and 0.59). This echoes
+# the course's Lab 8.1, where a linear regression on the 30 days of inputs beat the LSTM.
 #
-# This matches the course's own Lab 8 (Bitcoin volatility), where a linear regression beat the LSTM: what a forecast
-# reads matters more than how it processes it.
+# **What a fund manager could take from this.** A simple volatility rule protected the portfolio in two of the three
+# crises without lowering returns. A better volatility forecast did not improve it, and an AI rewarded directly for
+# profit chased past returns. Before paying for a more sophisticated model, a fund should check it against the
+# trailing-vol rule on risk-adjusted returns after costs. Every model in this study failed that test.
 
 # %% [markdown]
-# ## 21. Limits of this study
+# ## 22. Limits of this study
 # - **One market, one period.** Only the S&P 500, 2007 to November 2025 (2025 is a partial year).
-# - **Costs are simplified.** 5 basis points per unit traded, borrowing at the T-bill rate with no extra spread, and
-#   no allowance for the weight drifting within a week. Real leverage costs more, which would hurt the strategies that
-#   borrow most.
+# - **Costs are simplified.** The main results use 5 basis points per unit traded, borrowing at the T-bill rate, and
+#   no allowance for the weight drifting within a week. Section 20 tests higher costs, a borrowing spread and no
+#   borrowing; the order of the strategies did not change.
 # - **Small networks, limited tuning.** One architecture and one tuned setting (weight decay plus the number of
 #   training rounds). A larger search could change the networks' numbers, though it would also raise the risk of
 #   overfitting that the results already show.
 # - **The money network's design involves choices.** The forecast range, the smooth cap used in training and the
-#   level tune-up all shape what it can learn. The results were checked under three versions (section 14 and the
-#   first version above), and all three lost to the accuracy network.
+#   level tune-up all shape what it can learn. Three versions were tested (sections 11 and 14) and all three lost to
+#   the accuracy network, but other designs, for example one that outputs the weight directly, were not tried.
+# - **Fixed settings.** The 15% risk target, the 150% cap and weekly rebalancing were set once in advance and not
+#   varied, apart from the no-borrowing check in section 20.
 # - **Data timing.** The VIX closes 15 minutes after the stock market, and a few days in the Yahoo index carry a stale
 #   price (section 6). Neither affects weekly returns.
