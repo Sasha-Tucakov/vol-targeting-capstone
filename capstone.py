@@ -206,3 +206,136 @@ ax.set_ylabel("Annualised volatility")
 ax.set_title("S&P 500 weekly volatility, 1990-2025")
 ax.legend()
 plt.show()
+
+# %% [markdown]
+# # Part 2: the portfolios
+# ## 8. How a forecast becomes a portfolio
+# Every strategy holds the S&P 500 plus cash. Each Friday it sets the share in the S&P:
+#
+# **weight = target volatility ÷ forecast volatility**, kept between 0% and 150%.
+#
+# If we expect a calm week (forecast 10%) we hold 150% (capped); if we expect a storm (forecast 40%) we hold 37.5%.
+# The target is **15% a year**, fixed in advance. Above 100% the portfolio borrows at the T-bill rate.
+#
+# Each week the portfolio earns: weight × S&P return + (1 − weight) × T-bill rate − trading cost.
+# The trading cost is **0.05% of the amount traded** (5 basis points × the change in weight).
+#
+# We judge results mainly by the **Sharpe ratio** (return above cash per unit of risk, per year) and the **maximum
+# drawdown** (the worst fall from a peak). Raw returns are misleading here: the managed portfolios aim for 15% risk,
+# below the S&P's own ~19%, so they are expected to earn less while taking less risk.
+
+# %%
+TARGET_VOL, MAX_W, COST = 0.15, 1.5, 0.0005
+
+def weights_from(forecast):
+    return (TARGET_VOL / forecast).clip(0, MAX_W)
+
+def portfolio_returns(w, data, cost=COST):
+    turnover = w.diff().abs().fillna(0)      # shortcut: no cost on the very first week's entry, negligible over 19 years
+    return w * data["ret_next"] + (1 - w) * data["rf_next"] - cost * turnover
+
+def summary(ret, data, w):
+    excess = ret - data["rf_next"]
+    wealth = (1 + ret).cumprod()
+    years = len(ret) / 52
+    return pd.Series({
+        "Sharpe": excess.mean() / excess.std() * np.sqrt(52),
+        "Annual return": wealth.iloc[-1] ** (1 / years) - 1,
+        "Volatility": ret.std() * np.sqrt(52),
+        "Max drawdown": (wealth / wealth.cummax() - 1).min(),
+        "Avg weight": w.mean(),
+        "Turnover/yr": w.diff().abs().sum() / years,
+    })
+
+# self-check on a hand example: weight 1.5 in a week where S&P +2% and cash 0.1%, after moving from 1.0
+toy = pd.DataFrame({"ret_next": [0.0, 0.02], "rf_next": [0.001, 0.001]})
+r = portfolio_returns(pd.Series([1.0, 1.5]), toy)
+assert np.isclose(r.iloc[1], 1.5 * 0.02 + (-0.5) * 0.001 - 0.0005 * 0.5)   # borrowing 50% costs the T-bill rate
+assert weights_from(pd.Series([0.05, 0.15, 0.60])).tolist() == [1.5, 1.0, 0.25]
+
+# %% [markdown]
+# ## 9. Walk-forward testing: no peeking at the future
+# The models are tested the way they would have been used in real time. Every January from 2007 to 2025:
+# 1. **Train** on all weeks whose outcome was known before 1 January of that year.
+# 2. **Forecast** each week of the year ahead, without updating the model.
+# 3. Move forward one year and repeat, with the extra year added to the training data.
+#
+# So the 2008 crash is forecast by a model trained only on 1990–2007, and Covid by one trained on 1990–2019.
+# A week belongs to the year in which its outcome is known (its `target_end`), so no week falls between two years.
+#
+# **Level calibration (applied identically to every fitted model).** After each refit, the model's forecasts are
+# multiplied by one number so that, *on the training data*, their average equals the average realised volatility.
+# This puts all models on the same scale. That same number is then used unchanged for the year ahead.
+
+# %%
+TEST_YEARS = range(2007, 2026)
+
+# Model inputs, the same for the linear model and both neural networks. Volatilities enter as logs (they are skewed
+# and multiply rather than add); last week's return enters as is.
+X_COLS = ["log_rv1", "log_rv5", "log_rv22", "log_vix", "ret_past"]
+for c in ["rv1", "rv5", "rv22", "vix"]:
+    weekly[f"log_{c}"] = np.log(weekly[c].clip(lower=0.01))   # floor at 1%/yr: rv1 is 0 on the 4 stale-price days
+
+def walk_forward(fit):
+    """fit(train) must return a function mapping data -> forecast of LOG volatility."""
+    out = []
+    for year in TEST_YEARS:
+        start = pd.Timestamp(f"{year}-01-01")
+        train = weekly[weekly["target_end"] < start]
+        test = weekly[weekly["target_end"].dt.year == year]
+        assert train["target_end"].max() < start <= test.index.min() + pd.Timedelta(days=7)   # refit-boundary rule
+        predict = fit(train)
+        scale = train["target_vol"].mean() / np.exp(predict(train)).mean()   # level calibration, training data only
+        out.append(pd.Series(scale * np.exp(np.asarray(predict(test))), index=test.index))
+    return pd.concat(out)
+
+# %% [markdown]
+# ## 10. The benchmarks
+# 1. **Buy & hold:** 100% S&P every week.
+# 2. **Trailing-volatility rule:** forecast = the last 22 trading days' realised volatility. No fitting at all.
+#    This is the rule volatility-targeting funds actually use, and the one behind Moreira & Muir (2017).
+# 3. **Linear model (HAR-X):** a linear regression of next week's log volatility on the same five inputs the neural
+#    networks get. HAR is the standard academic volatility model (Corsi, 2009); "X" means extra inputs (VIX and last
+#    week's return). Giving it the networks' exact inputs means any gap later is down to the model, not the data.
+
+# %%
+def fit_linear(train):
+    X = np.column_stack([np.ones(len(train)), train[X_COLS]])
+    beta = np.linalg.lstsq(X, train["log_target"], rcond=None)[0]
+    return lambda d: np.column_stack([np.ones(len(d)), d[X_COLS]]) @ beta
+
+test = weekly[weekly["target_end"].dt.year.isin(TEST_YEARS)].copy()
+forecasts = {
+    "Trailing-vol rule": test["rv22"],
+    "Linear (HAR-X)": walk_forward(fit_linear),
+}
+assert all(f.index.equals(test.index) for f in forecasts.values())   # every test week forecast exactly once
+print(f"Test period: {test.index.min().date()} to {test.index.max().date()} ({len(test)} weeks)")
+
+# %% [markdown]
+# ## 11. First results (test period 2007–2025)
+# **Main table**, after trading costs. The second table repeats it with no costs, to show how much trading costs matter.
+
+# %%
+def results_table(forecasts, cost=COST):
+    rows = {"Buy & hold": summary(test["ret_next"], test, pd.Series(1.0, index=test.index))}
+    for name, f in forecasts.items():
+        w = weights_from(f)
+        rows[name] = summary(portfolio_returns(w, test, cost), test, w)
+    return pd.DataFrame(rows).T
+
+fmt = {"Sharpe": "{:.2f}", "Annual return": "{:.1%}", "Volatility": "{:.1%}", "Max drawdown": "{:.1%}",
+       "Avg weight": "{:.0%}", "Turnover/yr": "{:.1f}"}
+main = results_table(forecasts)
+print("After costs:"); display(main.style.format(fmt))
+print("Before costs:"); display(results_table(forecasts, cost=0).style.format(fmt))
+
+# %% [markdown]
+# **Accuracy:** the average forecast miss, measured as the root-mean-square error of log volatility (after level
+# calibration for fitted models). Lower is better. Later this is put next to the Sharpe ratios: is the most accurate
+# forecast also the one that makes the most money?
+
+# %%
+accuracy = pd.Series({name: np.sqrt(((np.log(f) - test["log_target"]) ** 2).mean()) for name, f in forecasts.items()},
+                     name="RMSE (log vol)")
+accuracy.round(3)
