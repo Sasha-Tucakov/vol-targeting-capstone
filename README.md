@@ -31,7 +31,7 @@ the VIX and last week's return):
 | # | Strategy | Sharpe ratio | Volatility | Worst fall | Accuracy (R²) |
 |---|---|---|---|---|---|
 | 1 | Buy-and-hold | 0.58 | 18.2% | −54.7% | – |
-| 2 | Constant risk (fixed stock share, no timing) | 0.54 | 16.9% | −54.1% | – |
+| 2 | Constant risk (fixed stock share, no timing) | 0.54 | 16.9% | −54.1% | −0.21 |
 | 3 | **Trailing-vol rule** (last 22 days, no AI) | **0.67** | 15.6% | **−35.6%** | 0.36 |
 | 4 | EWMA (RiskMetrics, the bank standard) | 0.65 | 15.6% | −34.8% | 0.39 |
 | 5 | Linear model (HAR-X, same 5 inputs) | 0.59 | 15.6% | −39.1% | 0.55 |
